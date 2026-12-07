@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <pthread.h>
 #include <string>
 
 using namespace std;
@@ -28,26 +29,62 @@ void printMatrix(const Matrix& a, int rows, int cols, int m) {
     }
 }
 
-double residualNorm(const Matrix& a, const Matrix& inverse) {
-    int n = static_cast<int>(a.size());
+namespace {
+
+struct ResidualTask {
+    const Matrix* a;
+    const Matrix* inverse;
+    int id;
+    int threads;
+    double sum = 0.0;
+};
+
+void* residualWorker(void* pointer) {
+    ResidualTask& t = *static_cast<ResidualTask*>(pointer);
+    const Matrix& a = *t.a;
+    const Matrix& inverse = *t.inverse;
+    const int n = static_cast<int>(a.size());
     vector<double> row(n);
-    double result = 0.0;
 
-    for (int i = 0; i < n; i++) {
+    for (int i = t.id; i < n; i += t.threads) {
         fill(row.begin(), row.end(), 0.0);
-
         for (int k = 0; k < n; k++) {
+            const double aik = a[i][k];
+            const double* inv = inverse[k].data();
             for (int j = 0; j < n; j++) {
-                row[j] += a[i][k] * inverse[k][j];
+                row[j] += aik * inv[j];
             }
         }
-
+        row[i] -= 1.0;
         for (int j = 0; j < n; j++) {
-            double diff = row[j] - (i == j ? 1.0 : 0.0);
-            result += diff * diff;
+            t.sum += row[j] * row[j];
         }
     }
+    return nullptr;
+}
 
+}  // namespace
+
+double residualNorm(const Matrix& a, const Matrix& inverse, int threads) {
+    vector<ResidualTask> tasks(threads);
+    vector<pthread_t> handles(threads);
+    int started = 0;
+
+    for (int id = 0; id < threads; id++) {
+        tasks[id] = {&a, &inverse, id, threads, 0.0};
+    }
+    for (; started < threads - 1; started++) {  // последний кусок считает main
+        if (pthread_create(&handles[started], nullptr, residualWorker, &tasks[started])) break;
+    }
+    for (int id = started; id < threads; id++) {  // если поток не создался - досчитаем сами
+        residualWorker(&tasks[id]);
+    }
+    for (int id = 0; id < started; id++) {
+        pthread_join(handles[id], nullptr);
+    }
+
+    double result = 0.0;
+    for (const auto& t : tasks) result += t.sum;
     return sqrt(result);
 }
 
@@ -98,7 +135,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    printf("Остаток: %.3e\n", residualNorm(a, inverse));
+    printf("Остаток: %.3e\n", residualNorm(a, inverse, threads));
     printf("Время: %.6f s\n", seconds);
     printf("Нити: %d\n", threads);
     return 0;
