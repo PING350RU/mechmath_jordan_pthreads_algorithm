@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <new>
 #include <iostream>
 #include <pthread.h>
 #include <string>
@@ -31,52 +33,68 @@ void printMatrix(const Matrix& a, int rows, int cols, int m) {
 
 namespace {
 
+constexpr int batch = 4;
+
 struct ResidualTask {
     const Matrix* a;
     const Matrix* inverse;
-    int id;
-    int threads;
+    const vector<int>* begin;
+    const vector<int>* end;
+    int id, threads;
+    vector<double> tmp;
     double sum = 0.0;
 };
 
 void* residualWorker(void* pointer) {
-    ResidualTask& t = *static_cast<ResidualTask*>(pointer);
+    auto& t = *static_cast<ResidualTask*>(pointer);
     const Matrix& a = *t.a;
     const Matrix& inverse = *t.inverse;
     const int n = static_cast<int>(a.size());
-    vector<double> row(n);
-
-    for (int i = t.id; i < n; i += t.threads) {
-        fill(row.begin(), row.end(), 0.0);
-        for (int k = 0; k < n; k++) {
-            const double aik = a[i][k];
+    auto& tmp = t.tmp;
+    double sum = 0.0;
+    for (int64_t i = t.id; i < n; i += int64_t(batch) * t.threads) {
+        const int rows = min<int64_t>(batch, 1 + (n - 1 - i) / t.threads);
+        fill(tmp.begin(), tmp.end(), 0.0);
+        for (int k = 0; k < n; ++k) {
             const double* inv = inverse[k].data();
-            for (int j = 0; j < n; j++) {
-                row[j] += aik * inv[j];
+            const int lo = (*t.begin)[k], hi = (*t.end)[k];
+            for (int r = 0; r < rows; ++r) {
+                double x = a[i + r * t.threads][k];
+                double* row = tmp.data() + size_t(r) * n;
+                for (int j = lo; j < hi; ++j) row[j] += x * inv[j];
             }
         }
-        row[i] -= 1.0;
-        for (int j = 0; j < n; j++) {
-            t.sum += row[j] * row[j];
+        for (int r = 0; r < rows; ++r) {
+            double* row = tmp.data() + size_t(r) * n;
+            row[i + r * t.threads] -= 1.0;
+            for (int j = 0; j < n; ++j) sum += row[j] * row[j];
         }
     }
+    t.sum = sum;
     return nullptr;
 }
 
-}  // namespace
+} 
 
 double residualNorm(const Matrix& a, const Matrix& inverse, int threads) {
+    const int n = static_cast<int>(a.size());
+    threads = min(threads, n);
+    vector<int> begin(n, 0), end(n, n);
+    for (int k = 0; k < n; ++k) {
+        while (begin[k] < n && inverse[k][begin[k]] == 0.0) ++begin[k];
+        while (end[k] > begin[k] && inverse[k][end[k] - 1] == 0.0) --end[k];
+    }
     vector<ResidualTask> tasks(threads);
     vector<pthread_t> handles(threads);
     int started = 0;
 
     for (int id = 0; id < threads; id++) {
-        tasks[id] = {&a, &inverse, id, threads, 0.0};
+        tasks[id] = {&a, &inverse, &begin, &end, id, threads, vector<double>(size_t(batch) * n)};
     }
-    for (; started < threads - 1; started++) {  // последний кусок считает main
+    for (; started < threads - 1; started++) {
         if (pthread_create(&handles[started], nullptr, residualWorker, &tasks[started])) break;
     }
-    for (int id = started; id < threads; id++) {  // если поток не создался - досчитаем сами
+    for (int id = started; id < threads; id++) {
         residualWorker(&tasks[id]);
     }
     for (int id = 0; id < started; id++) {
@@ -88,7 +106,7 @@ double residualNorm(const Matrix& a, const Matrix& inverse, int threads) {
     return sqrt(result);
 }
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[]) try {
     int n, m, k, threads;
 
     if (argc < 5 || argc > 6 ||
@@ -102,6 +120,7 @@ int main(int argc, char* argv[]) {
     }
 
     const char* filename = k == 0 ? argv[5] : nullptr;
+    if (size_t(n) > SIZE_MAX / sizeof(double) / 2 / n) throw bad_alloc();
     Matrix a(n, vector<double>(n, 0.0));
     Matrix inverse(n, vector<double>(n, 0.0));
 
@@ -127,7 +146,7 @@ int main(int argc, char* argv[]) {
         return 3;
     }
 
-    printf("Обратная матрицу:\n");
+    printf("Обратная матрица:\n");
     printMatrix(inverse, n, n, m);
 
     if (!initMatrix(n, k, filename, a)) {
@@ -137,6 +156,10 @@ int main(int argc, char* argv[]) {
 
     printf("Остаток: %.3e\n", residualNorm(a, inverse, threads));
     printf("Время: %.6f s\n", seconds);
-    printf("Нити: %d\n", threads);
+    printf("Нити: %d\n", min(threads, n));
     return 0;
+}
+catch (const bad_alloc&) {
+    cerr << "Недостаточно памяти для вычислений.\n";
+    return 1;
 }
